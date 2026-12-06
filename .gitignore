@@ -1,0 +1,7 @@
+.oci/
+*.pem
+*.key
+.env
+__pycache__/
+*.pyc
+*.log

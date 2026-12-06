@@ -1,0 +1,64 @@
+name: OCI Always Free A1 Recovery Sniper
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: oci-a1-recovery-sniper
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+  issues: write
+
+jobs:
+  snipe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install OCI SDK
+        run: pip install --quiet -r requirements.txt
+
+      - name: Run 15x Capacity-Report-Gated Sniper
+        id: sniper
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY_PEM: ${{ secrets.OCI_PRIVATE_KEY_PEM }}
+          OCI_AD: ${{ secrets.OCI_AD }}
+          OCI_BOOT_VOLUME_OCID: ${{ secrets.OCI_BOOT_VOLUME_OCID }}
+          OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
+          OCI_SSH_AUTHORIZED_KEYS: ${{ secrets.OCI_SSH_AUTHORIZED_KEYS }}
+          RUN_DURATION_SECONDS: '780'
+        run: python oci_sniper.py
+
+      - name: Notify via GitHub Issue and Auto-Disable Workflow on Success
+        if: steps.sniper.outputs.LAUNCH_SUCCEEDED == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WINNING_SHAPE: ${{ steps.sniper.outputs.WINNING_SHAPE }}
+          SSH_PORT_OPEN: ${{ steps.sniper.outputs.SSH_PORT_OPEN }}
+        run: |
+          gh issue create \
+            --title "OCI Always Free VM Launched (${WINNING_SHAPE})!" \
+            --body "Your OCI Always Free \`VM.Standard.A1.Flex\` (\`${WINNING_SHAPE}\`) instance launched from your preserved 160 GB boot volume!
+
+          - **TCP Port 22 Reachable**: \`${SSH_PORT_OPEN}\`
+          - **Public IP**: Masked from public logs for security — check OCI Console or run \`oci compute instance list-vnics\` locally to get the IP and stream your backup to \`D:\jsmo-recovery\`.
+          - This workflow has been automatically disabled so no duplicate VMs will be attempted."
+
+          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/oci-sniper.yml/disable"
