@@ -17,13 +17,13 @@ permissions:
 jobs:
   snipe:
     runs-on: ubuntu-latest
-    timeout-minutes: 65
+    timeout-minutes: 345
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: 'pip'
@@ -43,7 +43,7 @@ jobs:
           OCI_BOOT_VOLUME_OCID: ${{ secrets.OCI_BOOT_VOLUME_OCID }}
           OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
           OCI_SSH_AUTHORIZED_KEYS: ${{ secrets.OCI_SSH_AUTHORIZED_KEYS }}
-          RUN_DURATION_SECONDS: '3300'
+          RUN_DURATION_SECONDS: '19500'
         run: python oci_sniper.py
 
       - name: Notify via GitHub Issue and Auto-Disable Workflow on Success
@@ -62,3 +62,12 @@ jobs:
           - This workflow has been automatically disabled so no duplicate VMs will be attempted."
 
           gh api -X PUT "repos/${{ github.repository }}/actions/workflows/oci-sniper.yml/disable"
+
+      - name: Self-Chain Next 5.5-Hour Run
+        if: success() && steps.sniper.outputs.LAUNCH_SUCCEEDED != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.WORKFLOW_TRIGGER_TOKEN }}
+        run: |
+          if [ -n "$GH_TOKEN" ]; then
+            gh workflow run oci-sniper.yml --repo "${{ github.repository }}" --ref main
+          fi
