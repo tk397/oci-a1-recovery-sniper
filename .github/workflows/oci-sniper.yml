@@ -1,8 +1,6 @@
-name: OCI Always Free A1 Recovery Sniper
+name: OCI Always Free A1 Recovery Sniper (Manual Fallback)
 
 on:
-  schedule:
-    - cron: '7,37 * * * *'
   workflow_dispatch:
 
 concurrency:
@@ -17,7 +15,7 @@ permissions:
 jobs:
   snipe:
     runs-on: ubuntu-latest
-    timeout-minutes: 345
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -31,7 +29,7 @@ jobs:
       - name: Install OCI SDK
         run: pip install --quiet -r requirements.txt
 
-      - name: Run 15x Capacity-Report-Gated Sniper
+      - name: Run Manual Capacity-Report-Gated Sniper (15 min)
         id: sniper
         env:
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
@@ -43,7 +41,7 @@ jobs:
           OCI_BOOT_VOLUME_OCID: ${{ secrets.OCI_BOOT_VOLUME_OCID }}
           OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
           OCI_SSH_AUTHORIZED_KEYS: ${{ secrets.OCI_SSH_AUTHORIZED_KEYS }}
-          RUN_DURATION_SECONDS: '19500'
+          RUN_DURATION_SECONDS: '900'
         run: python oci_sniper.py
 
       - name: Notify via GitHub Issue and Auto-Disable Workflow on Success
@@ -62,12 +60,3 @@ jobs:
           - This workflow has been automatically disabled so no duplicate VMs will be attempted."
 
           gh api -X PUT "repos/${{ github.repository }}/actions/workflows/oci-sniper.yml/disable"
-
-      - name: Self-Chain Next 5.5-Hour Run
-        if: success() && steps.sniper.outputs.LAUNCH_SUCCEEDED != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.WORKFLOW_TRIGGER_TOKEN }}
-        run: |
-          if [ -n "$GH_TOKEN" ]; then
-            gh workflow run oci-sniper.yml --repo "${{ github.repository }}" --ref main
-          fi

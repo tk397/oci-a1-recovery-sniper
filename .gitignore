@@ -2,6 +2,14 @@
 *.pem
 *.key
 .env
+.env.*
 __pycache__/
 *.pyc
 *.log
+.venv/
+logs/
+cloudflare-worker/node_modules/
+cloudflare-worker/.wrangler/
+cloudflare-worker/.dev.vars
+cloudflare-worker/wrangler.local.jsonc
+cloudflare-worker/dist/
