@@ -42,6 +42,18 @@ export interface RunSummary {
   timestamp: string;
 }
 
+export interface SniperStats {
+  startedAt: string;
+  totalTicks: number;
+  capacityChecks: number;
+  launchAttempts: number;
+  rateLimits: number;
+  sensorHits: number;
+  lastLaunchAttemptAt: string | null;
+  lastLaunchShape: string | null;
+  lastLaunchStatus: string | null;
+}
+
 export const SHAPES: Record<string, ShapeSpec> = {
   "2/12": { label: "2/12", ocpus: 2, memoryInGBs: 12 },
   "1/6": { label: "1/6", ocpus: 1, memoryInGBs: 6 },
@@ -69,6 +81,15 @@ function toBase64Utf8(text: string): string {
     binary += String.fromCharCode(bytes[i]);
   }
   return btoa(binary);
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 export function selectAvailableShape(availMap: Record<string, string>): string | null {
@@ -117,6 +138,222 @@ async function safeJson<T>(res: Response): Promise<T | null> {
   }
 }
 
+async function recordTelemetry(
+  kv: KVNamespace,
+  summary: RunSummary,
+  deltas: {
+    capacityCheck?: boolean;
+    launchAttempt?: boolean;
+    rateLimit?: boolean;
+    sensorHit?: boolean;
+  }
+): Promise<void> {
+  const [existingStats, existingRecent] = await Promise.all([
+    kv.get<SniperStats>("stats", "json"),
+    kv.get<RunSummary[]>("recent_runs", "json"),
+  ]);
+
+  const stats: SniperStats = existingStats ?? {
+    startedAt: summary.timestamp,
+    totalTicks: 0,
+    capacityChecks: 0,
+    launchAttempts: 0,
+    rateLimits: 0,
+    sensorHits: 0,
+    lastLaunchAttemptAt: null,
+    lastLaunchShape: null,
+    lastLaunchStatus: null,
+  };
+
+  stats.totalTicks += 1;
+  if (deltas.capacityCheck) stats.capacityChecks += 1;
+  if (deltas.launchAttempt) {
+    stats.launchAttempts += 1;
+    stats.lastLaunchAttemptAt = summary.timestamp;
+    stats.lastLaunchShape = summary.targetShape ?? null;
+    stats.lastLaunchStatus = summary.launchStatus ?? null;
+  }
+  if (deltas.rateLimit) stats.rateLimits += 1;
+  if (deltas.sensorHit) stats.sensorHits += 1;
+
+  const recent = [summary, ...(existingRecent ?? [])].slice(0, 20);
+
+  await Promise.all([
+    kv.put("last_run", JSON.stringify(summary)),
+    kv.put("stats", JSON.stringify(stats)),
+    kv.put("recent_runs", JSON.stringify(recent)),
+  ]);
+}
+
+function isAuthorized(request: Request, url: URL, env: Env): boolean {
+  const expectedToken = (env.STATUS_TOKEN ?? "").trim();
+  if (!expectedToken) return false;
+  const authHeader = request.headers.get("authorization") ?? "";
+  if (authHeader === `Bearer ${expectedToken}`) return true;
+  const queryToken = url.searchParams.get("token") ?? "";
+  return queryToken === expectedToken;
+}
+
+function renderDashboardHtml(payload: {
+  launched: LaunchedState | null;
+  stats: SniperStats | null;
+  recentRuns: RunSummary[];
+  rateLimitUntil: number | null;
+}): string {
+  const { launched, stats, recentRuns, rateLimitUntil } = payload;
+  const nowMs = Date.now();
+  const isBackingOff = Boolean(rateLimitUntil && rateLimitUntil > nowMs);
+
+  let statusTitle = "Monitoring OCI Capacity";
+  let statusSubtitle = "Cloudflare Worker runs every 1 minute (24/7, online only — laptop/VPN not needed).";
+  let badgeClass = "badge-searching";
+
+  if (launched?.launched) {
+    statusTitle = `VM READY (${launched.shape})`;
+    statusSubtitle = `Source: ${launched.source} • Launched at ${launched.launchedAt} • Sniper auto-stopped.`;
+    badgeClass = "badge-success";
+  } else if (isBackingOff && rateLimitUntil) {
+    statusTitle = "Rate-Limit Backoff";
+    statusSubtitle = `Cooling down until ${new Date(rateLimitUntil).toISOString()}.`;
+    badgeClass = "badge-warn";
+  }
+
+  const rowsHtml =
+    recentRuns.length === 0
+      ? `<tr><td colspan="5" class="muted">No cron ticks recorded yet. First check runs within 60 seconds of deploy.</td></tr>`
+      : recentRuns
+          .map((r) => {
+            const time = escapeHtml(r.timestamp.replace("T", " ").replace("Z", " UTC"));
+            const sensor = escapeHtml(r.sensorStatus ?? (r.skipped ? `skipped:${r.reason ?? ""}` : "—"));
+            const shape = escapeHtml(r.targetShape ?? "—");
+            const trigger = escapeHtml(r.triggerReason ?? "—");
+            const outcome = escapeHtml(
+              r.launchStatus ?? (r.skipped ? r.reason ?? "skipped" : r.httpStatus ? `HTTP ${r.httpStatus}` : "—")
+            );
+            const rowCls = r.launched ? "row-win" : r.launchStatus === "RATE_LIMITED" ? "row-warn" : "";
+            return `<tr class="${rowCls}"><td>${time}</td><td>${sensor}</td><td>${shape}</td><td>${trigger}</td><td>${outcome}</td></tr>`;
+          })
+          .join("\n");
+
+  const totalTicks = stats?.totalTicks ?? 0;
+  const capacityChecks = stats?.capacityChecks ?? 0;
+  const launchAttempts = stats?.launchAttempts ?? 0;
+  const rateLimits = stats?.rateLimits ?? 0;
+  const sensorHits = stats?.sensorHits ?? 0;
+  const startedAt = stats?.startedAt ? escapeHtml(stats.startedAt.replace("T", " ").replace("Z", " UTC")) : "—";
+  const lastCheck = recentRuns[0]?.timestamp
+    ? escapeHtml(recentRuns[0].timestamp.replace("T", " ").replace("Z", " UTC"))
+    : "—";
+  const lastLaunchInfo =
+    stats?.lastLaunchAttemptAt && stats?.lastLaunchShape
+      ? `${escapeHtml(stats.lastLaunchShape)} • ${escapeHtml(stats.lastLaunchStatus ?? "—")}`
+      : "None yet";
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="refresh" content="30" />
+  <title>OCI A1 Recovery Sniper</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px 14px 40px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0b1020;
+      color: #e5e7eb;
+    }
+    .wrap { max-width: 820px; margin: 0 auto; }
+    .hero {
+      padding: 18px 20px;
+      border-radius: 14px;
+      margin-bottom: 16px;
+      border: 1px solid #24304d;
+      background: #131b31;
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      margin-bottom: 8px;
+    }
+    .badge-searching { background: #1d4ed8; color: #dbeafe; }
+    .badge-success { background: #15803d; color: #dcfce7; }
+    .badge-warn { background: #b45309; color: #fef3c7; }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    .sub { margin: 0; color: #9ca3af; font-size: 13px; line-height: 1.45; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: #131b31;
+      border: 1px solid #24304d;
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .label { color: #9ca3af; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+    .val { font-size: 20px; font-weight: 700; margin-top: 4px; color: #f9fafb; }
+    .val-sm { font-size: 13px; font-weight: 600; margin-top: 6px; color: #f3f4f6; }
+    .table-box {
+      background: #131b31;
+      border: 1px solid #24304d;
+      border-radius: 12px;
+      overflow-x: auto;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { padding: 9px 10px; text-align: left; border-bottom: 1px solid #1e293b; white-space: nowrap; }
+    th { color: #9ca3af; font-weight: 600; font-size: 11px; text-transform: uppercase; }
+    tr:last-child td { border-bottom: none; }
+    .row-win td { background: rgba(21, 128, 61, 0.25); color: #bbf7d0; font-weight: 600; }
+    .row-warn td { background: rgba(180, 83, 9, 0.2); color: #fde68a; }
+    .muted { color: #9ca3af; text-align: center; padding: 18px; }
+    .foot { margin-top: 12px; font-size: 11.5px; color: #6b7280; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hero">
+      <span class="badge ${badgeClass}">${escapeHtml(launched?.launched ? "Launched" : isBackingOff ? "Backoff" : "Live 24/7")}</span>
+      <h1>${escapeHtml(statusTitle)}</h1>
+      <p class="sub">${escapeHtml(statusSubtitle)}</p>
+    </div>
+
+    <div class="grid">
+      <div class="card"><div class="label">Total Ticks</div><div class="val">${totalTicks}</div></div>
+      <div class="card"><div class="label">Capacity Checks</div><div class="val">${capacityChecks}</div></div>
+      <div class="card"><div class="label">Launch Probes</div><div class="val">${launchAttempts}</div></div>
+      <div class="card"><div class="label">Sensor Hits</div><div class="val">${sensorHits}</div></div>
+      <div class="card"><div class="label">429 Rate Limits</div><div class="val">${rateLimits}</div></div>
+      <div class="card"><div class="label">Last Launch Probe</div><div class="val-sm">${lastLaunchInfo}</div></div>
+    </div>
+
+    <div class="table-box">
+      <table>
+        <thead>
+          <tr><th>Time</th><th>Sensor (2/12 → 1/1)</th><th>Shape</th><th>Trigger</th><th>Result</th></tr>
+        </thead>
+        <tbody>
+          ${rowsHtml}
+        </tbody>
+      </table>
+    </div>
+
+    <p class="foot">Started: ${startedAt} • Last Check: ${lastCheck} • Auto-refreshes every 30s • Data &amp; OCIDs stay hidden</p>
+  </div>
+</body>
+</html>`;
+}
+
 export async function runScheduledTick(
   scheduledTimeMs: number,
   env: Env,
@@ -148,6 +385,7 @@ export async function runScheduledTick(
       rateLimitUntil,
       timestamp: nowIso,
     };
+    await recordTelemetry(env.SNIPER_STATE, summary, {});
     console.log(JSON.stringify({ event: "tick", ...summary }));
     return summary;
   }
@@ -185,7 +423,7 @@ export async function runScheduledTick(
         rateLimitUntil: until,
         timestamp: nowIso,
       };
-      await env.SNIPER_STATE.put("last_run", JSON.stringify(summary));
+      await recordTelemetry(env.SNIPER_STATE, summary, { capacityCheck: true, rateLimit: true });
       console.log(JSON.stringify({ event: "tick", ...summary }));
       return summary;
     }
@@ -218,8 +456,9 @@ export async function runScheduledTick(
   let targetShape: string | null = null;
   let triggerReason: string | null = null;
   const minuteBucket = Math.floor(scheduledTimeMs / 60_000);
+  const sensorHit = sensorStatus === "AVAILABLE" && Boolean(availableShape);
 
-  if (sensorStatus === "AVAILABLE" && availableShape) {
+  if (sensorHit && availableShape) {
     targetShape = availableShape;
     triggerReason = "SENSOR-STRIKE";
   } else if (minuteBucket % 3 === 0) {
@@ -237,7 +476,7 @@ export async function runScheduledTick(
       httpStatus: capHttpStatus || null,
       timestamp: nowIso,
     };
-    await env.SNIPER_STATE.put("last_run", JSON.stringify(summary));
+    await recordTelemetry(env.SNIPER_STATE, summary, { capacityCheck: true, sensorHit });
     console.log(JSON.stringify({ event: "tick", ...summary }));
     return summary;
   }
@@ -257,7 +496,7 @@ export async function runScheduledTick(
       rateLimitUntil: until,
       timestamp: nowIso,
     };
-    await env.SNIPER_STATE.put("last_run", JSON.stringify(summary));
+    await recordTelemetry(env.SNIPER_STATE, summary, { capacityCheck: true, rateLimit: true, sensorHit });
     console.log(JSON.stringify({ event: "tick", ...summary }));
     return summary;
   }
@@ -270,12 +509,15 @@ export async function runScheduledTick(
       httpStatus: listRes.status,
       timestamp: nowIso,
     };
-    await env.SNIPER_STATE.put("last_run", JSON.stringify(summary));
+    await recordTelemetry(env.SNIPER_STATE, summary, { capacityCheck: true, sensorHit });
     console.log(JSON.stringify({ event: "tick", ...summary }));
     return summary;
   }
 
-  const instances = (await safeJson<Array<{ id?: string; lifecycleState?: string; shapeConfig?: { ocpus?: number; memoryInGBs?: number } }>>(listRes)) ?? [];
+  const instances =
+    (await safeJson<
+      Array<{ id?: string; lifecycleState?: string; shapeConfig?: { ocpus?: number; memoryInGBs?: number } }>
+    >(listRes)) ?? [];
   const active = instances.find((i) => i.lifecycleState !== "TERMINATED" && i.lifecycleState !== "TERMINATING");
   if (active && active.id) {
     const sc = active.shapeConfig;
@@ -297,7 +539,7 @@ export async function runScheduledTick(
       httpStatus: 200,
       timestamp: nowIso,
     };
-    await env.SNIPER_STATE.put("last_run", JSON.stringify(summary));
+    await recordTelemetry(env.SNIPER_STATE, summary, { capacityCheck: true, sensorHit });
     console.log(JSON.stringify({ event: "launched", ...summary }));
     return summary;
   }
@@ -356,7 +598,7 @@ export async function runScheduledTick(
       httpStatus: launchRes.status,
       timestamp: nowIso,
     };
-    await env.SNIPER_STATE.put("last_run", JSON.stringify(summary));
+    await recordTelemetry(env.SNIPER_STATE, summary, { capacityCheck: true, launchAttempt: true, sensorHit });
     console.log(JSON.stringify({ event: "launched", ...summary }));
     return summary;
   }
@@ -365,11 +607,13 @@ export async function runScheduledTick(
   const msg = errPayload?.message ?? "";
   let launchStatus = `HTTP_${launchRes.status}`;
   let newRateLimitUntil: number | null = null;
+  let rateLimited = false;
 
   if (msg.includes("Out of host capacity") || msg.includes("Out of capacity")) {
     launchStatus = "OUT_OF_CAPACITY";
   } else if (launchRes.status === 429 || errPayload?.code === "TooManyRequests") {
     launchStatus = "RATE_LIMITED";
+    rateLimited = true;
     newRateLimitUntil = Date.now() + 180_000;
     await env.SNIPER_STATE.put("rate_limit_until", String(newRateLimitUntil), { expirationTtl: 600 });
   } else if (errPayload?.code) {
@@ -386,7 +630,12 @@ export async function runScheduledTick(
     rateLimitUntil: newRateLimitUntil,
     timestamp: nowIso,
   };
-  await env.SNIPER_STATE.put("last_run", JSON.stringify(summary));
+  await recordTelemetry(env.SNIPER_STATE, summary, {
+    capacityCheck: true,
+    launchAttempt: true,
+    rateLimit: rateLimited,
+    sensorHit,
+  });
   console.log(JSON.stringify({ event: "tick", ...summary }));
   return summary;
 }
@@ -398,29 +647,52 @@ export default {
 
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    if (request.method !== "GET" || url.pathname !== "/status") {
+    if (request.method !== "GET" || (url.pathname !== "/status" && url.pathname !== "/dashboard")) {
       return new Response("Not Found", { status: 404 });
     }
 
-    const expectedToken = (env.STATUS_TOKEN ?? "").trim();
-    const authHeader = request.headers.get("authorization") ?? "";
-    if (!expectedToken || authHeader !== `Bearer ${expectedToken}`) {
+    if (!isAuthorized(request, url, env)) {
       return new Response("Not Found", { status: 404 });
     }
 
-    const [launched, lastRun, rateLimitUntil] = await Promise.all([
+    const [launched, lastRun, stats, recentRuns, rateLimitUntilRaw] = await Promise.all([
       env.SNIPER_STATE.get<LaunchedState>("launched", "json"),
       env.SNIPER_STATE.get<RunSummary>("last_run", "json"),
+      env.SNIPER_STATE.get<SniperStats>("stats", "json"),
+      env.SNIPER_STATE.get<RunSummary[]>("recent_runs", "json"),
       env.SNIPER_STATE.get("rate_limit_until"),
     ]);
 
-    return Response.json({
-      launched: Boolean(launched?.launched),
-      shape: launched?.shape ?? null,
-      source: launched?.source ?? null,
-      launchedAt: launched?.launchedAt ?? null,
-      rateLimitUntil: rateLimitUntil ? Number(rateLimitUntil) : null,
-      lastRun: lastRun ?? null,
-    });
+    const rateLimitUntil = rateLimitUntilRaw ? Number(rateLimitUntilRaw) : null;
+
+    if (url.pathname === "/dashboard") {
+      const html = renderDashboardHtml({
+        launched: launched ?? null,
+        stats: stats ?? null,
+        recentRuns: recentRuns ?? [],
+        rateLimitUntil,
+      });
+      return new Response(html, {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+        },
+      });
+    }
+
+    return Response.json(
+      {
+        launched: Boolean(launched?.launched),
+        shape: launched?.shape ?? null,
+        source: launched?.source ?? null,
+        launchedAt: launched?.launchedAt ?? null,
+        rateLimitUntil,
+        stats: stats ?? null,
+        lastRun: lastRun ?? null,
+        recentRuns: recentRuns ?? [],
+      },
+      { headers: { "cache-control": "no-store" } }
+    );
   },
 } satisfies ExportedHandler<Env>;

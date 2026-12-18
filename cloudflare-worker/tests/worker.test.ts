@@ -197,6 +197,15 @@ describe("runScheduledTick", () => {
     const saved = JSON.parse(kv._store.get("launched")!);
     expect(saved.launched).toBe(true);
     expect(saved.shape).toBe("1/1");
+
+    const stats = JSON.parse(kv._store.get("stats")!);
+    expect(stats.capacityChecks).toBe(1);
+    expect(stats.launchAttempts).toBe(1);
+    expect(stats.sensorHits).toBe(1);
+
+    const recent = JSON.parse(kv._store.get("recent_runs")!);
+    expect(recent).toHaveLength(1);
+    expect(recent[0].targetShape).toBe("1/1");
   });
 
   it("detects existing instance and stops without calling LaunchInstance", async () => {
@@ -234,7 +243,27 @@ describe("runScheduledTick", () => {
       env
     );
     expect(authorized.status).toBe(200);
-    const body = (await authorized.json()) as { launched: boolean };
+    const body = (await authorized.json()) as { launched: boolean; stats: unknown; recentRuns: unknown[] };
     expect(body.launched).toBe(false);
+    expect(body.recentRuns).toEqual([]);
+  });
+
+  it("serves mobile-friendly HTML /dashboard when authenticated via query token", async () => {
+    const kv = createMockKv();
+    const { pem } = await generateTestPkcs8Pem();
+    const env = makeEnv(pem, kv);
+
+    const unauth = await worker.fetch(new Request("https://example.com/dashboard"), env);
+    expect(unauth.status).toBe(404);
+
+    const res = await worker.fetch(
+      new Request("https://example.com/dashboard?token=secret-status-token"),
+      env
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    const html = await res.text();
+    expect(html).toContain("OCI A1 Recovery Sniper");
+    expect(html).toContain("Monitoring OCI Capacity");
   });
 });

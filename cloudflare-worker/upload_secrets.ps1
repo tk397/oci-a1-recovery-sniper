@@ -75,6 +75,14 @@ foreach ($name in $secrets.Keys) {
 }
 
 $tokenFile = Join-Path $repoRoot 'logs\cf-status-token.txt'
+$dashboardFile = Join-Path $repoRoot 'logs\dashboard-url.txt'
+$dashboardUrl = "https://oci-sniper-worker.tf-kharabsheh.workers.dev/dashboard?token=$statusToken"
+$statusUrl = "https://oci-sniper-worker.tf-kharabsheh.workers.dev/status?token=$statusToken"
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $tokenFile) | Out-Null
 [System.IO.File]::WriteAllText($tokenFile, $statusToken, (New-Object System.Text.UTF8Encoding($false)))
-Write-Output "All encrypted Worker secrets uploaded. Status token saved locally to logs/cf-status-token.txt (gitignored)."
+[System.IO.File]::WriteAllText($dashboardFile, "Dashboard: $dashboardUrl`nJSON API:  $statusUrl`n", (New-Object System.Text.UTF8Encoding($false)))
+Write-Output "All encrypted Worker secrets uploaded."
+Write-Output "Bookmark your private dashboard URL (also saved in logs/dashboard-url.txt):"
+Write-Output "  $dashboardUrl"
+Write-Output "JSON status endpoint:"
+Write-Output "  $statusUrl"
