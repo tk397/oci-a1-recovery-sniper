@@ -141,12 +141,16 @@ async function safeJson<T>(res: Response): Promise<T | null> {
 export interface CombinedState {
   launched: LaunchedState | null;
   rateLimitUntil: number | null;
+  lastSavedBucket?: number | null;
   stats: SniperStats;
   lastRun: RunSummary | null;
   recentRuns: RunSummary[];
 }
 
 const STATE_KEY = "sniper_state";
+// Flush telemetry to KV every 20 minutes during quiet OUT_OF_CAPACITY stretches (~72 writes/day = 7.2% of free cap).
+// Important events (VM launched, sensor AVAILABLE hit, HTTP 429, unexpected HTTP error) always flush immediately.
+const KV_CHECKPOINT_MINUTES = 20;
 
 async function loadState(kv: KVNamespace, nowIso: string): Promise<CombinedState> {
   const combined = await kv.get<CombinedState>(STATE_KEY, "json");
@@ -185,6 +189,7 @@ async function loadState(kv: KVNamespace, nowIso: string): Promise<CombinedState
 function applyTelemetry(
   state: CombinedState,
   summary: RunSummary,
+  currentBucket: number,
   deltas: {
     capacityCheck?: boolean;
     launchAttempt?: boolean;
@@ -192,6 +197,22 @@ function applyTelemetry(
     sensorHit?: boolean;
   }
 ): void {
+  // Account for any quiet ticks/4m probes that ran without writing to KV since lastSavedBucket
+  const prevBucket = state.lastSavedBucket;
+  if (typeof prevBucket === "number" && currentBucket > prevBucket && currentBucket - prevBucket <= 120) {
+    const missedTicks = currentBucket - prevBucket - 1;
+    if (missedTicks > 0) {
+      let missedProbes = 0;
+      for (let b = prevBucket + 1; b < currentBucket; b++) {
+        if (b % 4 === 0) missedProbes += 1;
+      }
+      state.stats.totalTicks += missedTicks;
+      state.stats.capacityChecks += missedTicks;
+      state.stats.launchAttempts += missedProbes;
+    }
+  }
+
+  state.lastSavedBucket = currentBucket;
   state.stats.totalTicks += 1;
   if (deltas.capacityCheck) state.stats.capacityChecks += 1;
   if (deltas.launchAttempt) {
@@ -207,7 +228,17 @@ function applyTelemetry(
 }
 
 async function saveState(kv: KVNamespace, state: CombinedState): Promise<void> {
-  await kv.put(STATE_KEY, JSON.stringify(state));
+  try {
+    await kv.put(STATE_KEY, JSON.stringify(state));
+  } catch (err) {
+    // Never allow a KV daily-cap 429 error to crash or block OCI sniping
+    console.error(
+      JSON.stringify({
+        event: "kv_put_error",
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+  }
 }
 
 function isAuthorized(request: Request, url: URL, env: Env): boolean {
@@ -373,7 +404,7 @@ function renderDashboardHtml(payload: {
       </table>
     </div>
 
-    <p class="foot">Started: ${startedAt} • Last Logged Probe: ${lastCheck} • 1-min sensor / 4-min fallback (~360 KV writes/day) • Auto-refreshes every 30s</p>
+    <p class="foot">Started: ${startedAt} • Last Checkpoint: ${lastCheck} • 1m sensor / 4m launch / 20m KV sync (~72 writes/day) • Instant update on launch</p>
   </div>
 </body>
 </html>`;
@@ -385,6 +416,7 @@ export async function runScheduledTick(
   fetchFn: typeof fetch = fetch
 ): Promise<RunSummary> {
   const nowIso = new Date().toISOString();
+  const minuteBucket = Math.floor(scheduledTimeMs / 60_000);
   const state = await loadState(env.SNIPER_STATE, nowIso);
 
   // 1. Short-circuit immediately if a VM was already launched
@@ -445,7 +477,7 @@ export async function runScheduledTick(
         rateLimitUntil: until,
         timestamp: nowIso,
       };
-      applyTelemetry(state, summary, { capacityCheck: true, rateLimit: true });
+      applyTelemetry(state, summary, minuteBucket, { capacityCheck: true, rateLimit: true });
       await saveState(env.SNIPER_STATE, state);
       console.log(JSON.stringify({ event: "tick", ...summary }));
       return summary;
@@ -479,7 +511,6 @@ export async function runScheduledTick(
   // Using 4-min fallback keeps KV writes at ~360/day (36% of Cloudflare's 1,000/day free cap)
   let targetShape: string | null = null;
   let triggerReason: string | null = null;
-  const minuteBucket = Math.floor(scheduledTimeMs / 60_000);
   const sensorHit = sensorStatus === "AVAILABLE" && Boolean(availableShape);
 
   if (sensorHit && availableShape) {
@@ -502,7 +533,7 @@ export async function runScheduledTick(
     };
     // Skip KV write on quiet OUT_OF_CAPACITY ticks to stay well under the 1,000 writes/day free cap
     if (sensorStatus !== "OUT_OF_CAPACITY") {
-      applyTelemetry(state, summary, { capacityCheck: true, sensorHit });
+      applyTelemetry(state, summary, minuteBucket, { capacityCheck: true, sensorHit });
       await saveState(env.SNIPER_STATE, state);
     }
     console.log(JSON.stringify({ event: "tick", ...summary }));
@@ -524,7 +555,7 @@ export async function runScheduledTick(
       rateLimitUntil: until,
       timestamp: nowIso,
     };
-    applyTelemetry(state, summary, { capacityCheck: true, rateLimit: true, sensorHit });
+    applyTelemetry(state, summary, minuteBucket, { capacityCheck: true, rateLimit: true, sensorHit });
     await saveState(env.SNIPER_STATE, state);
     console.log(JSON.stringify({ event: "tick", ...summary }));
     return summary;
@@ -538,7 +569,7 @@ export async function runScheduledTick(
       httpStatus: listRes.status,
       timestamp: nowIso,
     };
-    applyTelemetry(state, summary, { capacityCheck: true, sensorHit });
+    applyTelemetry(state, summary, minuteBucket, { capacityCheck: true, sensorHit });
     await saveState(env.SNIPER_STATE, state);
     console.log(JSON.stringify({ event: "tick", ...summary }));
     return summary;
@@ -569,7 +600,7 @@ export async function runScheduledTick(
       httpStatus: 200,
       timestamp: nowIso,
     };
-    applyTelemetry(state, summary, { capacityCheck: true, sensorHit });
+    applyTelemetry(state, summary, minuteBucket, { capacityCheck: true, sensorHit });
     await saveState(env.SNIPER_STATE, state);
     console.log(JSON.stringify({ event: "launched", ...summary }));
     return summary;
@@ -629,7 +660,7 @@ export async function runScheduledTick(
       httpStatus: launchRes.status,
       timestamp: nowIso,
     };
-    applyTelemetry(state, summary, { capacityCheck: true, launchAttempt: true, sensorHit });
+    applyTelemetry(state, summary, minuteBucket, { capacityCheck: true, launchAttempt: true, sensorHit });
     await saveState(env.SNIPER_STATE, state);
     console.log(JSON.stringify({ event: "launched", ...summary }));
     return summary;
@@ -666,13 +697,21 @@ export async function runScheduledTick(
     rateLimitUntil: newRateLimitUntil,
     timestamp: nowIso,
   };
-  applyTelemetry(state, summary, {
-    capacityCheck: true,
-    launchAttempt: true,
-    rateLimit: rateLimited,
-    sensorHit,
-  });
-  await saveState(env.SNIPER_STATE, state);
+  const shouldFlushKv =
+    sensorHit ||
+    rateLimited ||
+    launchStatus !== "OUT_OF_CAPACITY" ||
+    minuteBucket % KV_CHECKPOINT_MINUTES === 0;
+
+  if (shouldFlushKv) {
+    applyTelemetry(state, summary, minuteBucket, {
+      capacityCheck: true,
+      launchAttempt: true,
+      rateLimit: rateLimited,
+      sensorHit,
+    });
+    await saveState(env.SNIPER_STATE, state);
+  }
   console.log(JSON.stringify({ event: "tick", ...summary }));
   return summary;
 }

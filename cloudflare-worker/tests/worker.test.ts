@@ -244,6 +244,75 @@ describe("runScheduledTick", () => {
     expect(kv.put).not.toHaveBeenCalled();
   });
 
+  it("skips KV write on non-checkpoint 4m fallback OUT_OF_CAPACITY probes and rolls counts up at 20m checkpoint", async () => {
+    const kv = createMockKv();
+    const { pem } = await generateTestPkcs8Pem();
+    const env = makeEnv(pem, kv);
+
+    // 1. Checkpoint at minute 0 -> writes KV
+    const fetch0 = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ shapeAvailabilities: [] }))
+      .mockResolvedValueOnce(Response.json([]))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ code: "InternalError", message: "Out of host capacity." }), { status: 500 })
+      );
+    await runScheduledTick(0, env, fetch0);
+    expect(kv.put).toHaveBeenCalledTimes(1);
+
+    // 2. Non-checkpoint 4m fallback at minute 4 -> fires LaunchInstance, 0 KV writes
+    const fetch4 = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ shapeAvailabilities: [] }))
+      .mockResolvedValueOnce(Response.json([]))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ code: "InternalError", message: "Out of host capacity." }), { status: 500 })
+      );
+    const sum4 = await runScheduledTick(4 * 60_000, env, fetch4);
+    expect(sum4.launchStatus).toBe("OUT_OF_CAPACITY");
+    expect(fetch4).toHaveBeenCalledTimes(3);
+    expect(kv.put).toHaveBeenCalledTimes(1);
+
+    // 3. Next 20m checkpoint at minute 20 -> writes KV and rolls up ticks 1..20 (20 ticks, 5 launch probes: 4,8,12,16,20)
+    const fetch20 = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ shapeAvailabilities: [] }))
+      .mockResolvedValueOnce(Response.json([]))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ code: "InternalError", message: "Out of host capacity." }), { status: 500 })
+      );
+    await runScheduledTick(20 * 60_000, env, fetch20);
+    expect(kv.put).toHaveBeenCalledTimes(2);
+
+    const saved = JSON.parse(kv._store.get("sniper_state")!);
+    expect(saved.stats.totalTicks).toBe(21);
+    expect(saved.stats.capacityChecks).toBe(21);
+    expect(saved.stats.launchAttempts).toBe(6);
+  });
+
+  it("never crashes sniping if KV daily write cap throws 429 on put", async () => {
+    const kv = createMockKv();
+    kv.put = vi.fn(async () => {
+      throw new Error("KV PUT failed: 429 Too Many Requests");
+    });
+    const { pem } = await generateTestPkcs8Pem();
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          shapeAvailabilities: [
+            { availabilityStatus: "AVAILABLE", instanceShapeConfig: { ocpus: 1, memoryInGBs: 2 } },
+          ],
+        })
+      )
+      .mockResolvedValueOnce(Response.json([]))
+      .mockResolvedValueOnce(Response.json({ id: "ocid1.instance.oc1..ok", lifecycleState: "PROVISIONING" }));
+
+    const summary = await runScheduledTick(60_000, makeEnv(pem, kv), mockFetch);
+    expect(summary.launched).toBe(true);
+    expect(summary.launchStatus).toBe("SUCCEEDED");
+  });
+
   it("launches 1/1 when capacity report shows only 1/1 available and saves single KV key", async () => {
     const kv = createMockKv();
     const { pem } = await generateTestPkcs8Pem();
