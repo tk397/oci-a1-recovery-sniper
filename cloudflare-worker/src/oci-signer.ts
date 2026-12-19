@@ -8,11 +8,11 @@ export interface OciAuthConfig {
 const keyCache = new Map<string, CryptoKey>();
 
 function pemToArrayBuffer(pem: string): ArrayBuffer {
-  const normalized = pem.replace(/\\n/g, "\n").trim();
-  const base64 = normalized
-    .replace(/-----BEGIN [A-Z0-9 ]+-----/g, "")
-    .replace(/-----END [A-Z0-9 ]+-----/g, "")
-    .replace(/\s+/g, "");
+  const normalized = pem.replace(/\\n/g, "\n").replace(/\r\n/g, "\n").trim();
+  const blockMatch = normalized.match(
+    /-----BEGIN [A-Z0-9 ]+-----([\s\S]*?)-----END [A-Z0-9 ]+-----/
+  );
+  const base64 = (blockMatch ? blockMatch[1] : normalized).replace(/\s+/g, "");
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {

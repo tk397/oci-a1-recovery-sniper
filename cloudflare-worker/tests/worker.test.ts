@@ -144,6 +144,46 @@ describe("buildOciSignedHeaders", () => {
     );
     expect(ok).toBe(true);
   });
+
+  it("ignores trailing OCI_API_KEY label after END PRIVATE KEY footer", async () => {
+    const { pem, publicKey } = await generateTestPkcs8Pem();
+    const pemWithOciLabel = `${pem}\nOCI_API_KEY\n`;
+    const url = "https://iaas.me-riyadh-1.oraclecloud.com/20160918/instances?compartmentId=ocid1.test";
+    const date = "Sat, 19 Dec 2026 00:54:00 GMT";
+
+    const headers = await buildOciSignedHeaders(
+      {
+        tenancy: "ocid1.tenancy.oc1..test",
+        user: "ocid1.user.oc1..test",
+        fingerprint: "aa:bb:cc",
+        privateKeyPem: pemWithOciLabel,
+      },
+      "GET",
+      url,
+      undefined,
+      date
+    );
+
+    const sigMatch = headers["authorization"].match(/signature="([^"]+)"/);
+    expect(sigMatch).not.toBeNull();
+    const sigBin = atob(sigMatch![1]);
+    const sigBytes = new Uint8Array(sigBin.length);
+    for (let i = 0; i < sigBin.length; i++) sigBytes[i] = sigBin.charCodeAt(i);
+
+    const signingString = [
+      `date: ${date}`,
+      "(request-target): get /20160918/instances?compartmentId=ocid1.test",
+      "host: iaas.me-riyadh-1.oraclecloud.com",
+    ].join("\n");
+
+    const ok = await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5",
+      publicKey,
+      sigBytes,
+      new TextEncoder().encode(signingString)
+    );
+    expect(ok).toBe(true);
+  });
 });
 
 describe("runScheduledTick", () => {
