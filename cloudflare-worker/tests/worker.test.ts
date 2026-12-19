@@ -190,13 +190,29 @@ describe("runScheduledTick", () => {
   it("short-circuits immediately if KV already records launched=true", async () => {
     const kv = createMockKv();
     kv._store.set(
-      "launched",
+      "sniper_state",
       JSON.stringify({
-        launched: true,
-        source: "launch",
-        shape: "1/1",
-        instanceId: "ocid1.instance.oc1..abc",
-        launchedAt: "2026-12-19T00:00:00Z",
+        launched: {
+          launched: true,
+          source: "launch",
+          shape: "1/1",
+          instanceId: "ocid1.instance.oc1..abc",
+          launchedAt: "2026-12-19T00:00:00Z",
+        },
+        rateLimitUntil: null,
+        stats: {
+          startedAt: "2026-12-19T00:00:00Z",
+          totalTicks: 1,
+          capacityChecks: 1,
+          launchAttempts: 1,
+          rateLimits: 0,
+          sensorHits: 1,
+          lastLaunchAttemptAt: "2026-12-19T00:00:00Z",
+          lastLaunchShape: "1/1",
+          lastLaunchStatus: "SUCCEEDED",
+        },
+        lastRun: null,
+        recentRuns: [],
       })
     );
     const { pem } = await generateTestPkcs8Pem();
@@ -206,9 +222,29 @@ describe("runScheduledTick", () => {
     expect(summary.skipped).toBe(true);
     expect(summary.reason).toBe("already_launched");
     expect(mockFetch).not.toHaveBeenCalled();
+    expect(kv.put).not.toHaveBeenCalled();
   });
 
-  it("launches 1/1 when capacity report shows only 1/1 available and records KV", async () => {
+  it("skips KV write on quiet OUT_OF_CAPACITY sensor-only ticks", async () => {
+    const kv = createMockKv();
+    const { pem } = await generateTestPkcs8Pem();
+    const mockFetch = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        shapeAvailabilities: [
+          { availabilityStatus: "OUT_OF_HOST_CAPACITY", instanceShapeConfig: { ocpus: 2, memoryInGBs: 12 } },
+        ],
+      })
+    );
+
+    // minuteBucket = 1 (not divisible by 4) -> sensor-only tick
+    const summary = await runScheduledTick(60_000, makeEnv(pem, kv), mockFetch);
+    expect(summary.sensorStatus).toBe("OUT_OF_CAPACITY");
+    expect(summary.targetShape).toBeNull();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(kv.put).not.toHaveBeenCalled();
+  });
+
+  it("launches 1/1 when capacity report shows only 1/1 available and saves single KV key", async () => {
     const kv = createMockKv();
     const { pem } = await generateTestPkcs8Pem();
     const mockFetch = vi
@@ -233,19 +269,16 @@ describe("runScheduledTick", () => {
     expect(summary.triggerReason).toBe("SENSOR-STRIKE");
     expect(summary.launchStatus).toBe("SUCCEEDED");
     expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(kv.put).toHaveBeenCalledTimes(1);
 
-    const saved = JSON.parse(kv._store.get("launched")!);
-    expect(saved.launched).toBe(true);
-    expect(saved.shape).toBe("1/1");
-
-    const stats = JSON.parse(kv._store.get("stats")!);
-    expect(stats.capacityChecks).toBe(1);
-    expect(stats.launchAttempts).toBe(1);
-    expect(stats.sensorHits).toBe(1);
-
-    const recent = JSON.parse(kv._store.get("recent_runs")!);
-    expect(recent).toHaveLength(1);
-    expect(recent[0].targetShape).toBe("1/1");
+    const saved = JSON.parse(kv._store.get("sniper_state")!);
+    expect(saved.launched.launched).toBe(true);
+    expect(saved.launched.shape).toBe("1/1");
+    expect(saved.stats.capacityChecks).toBe(1);
+    expect(saved.stats.launchAttempts).toBe(1);
+    expect(saved.stats.sensorHits).toBe(1);
+    expect(saved.recentRuns).toHaveLength(1);
+    expect(saved.recentRuns[0].targetShape).toBe("1/1");
   });
 
   it("detects existing instance and stops without calling LaunchInstance", async () => {
@@ -260,12 +293,13 @@ describe("runScheduledTick", () => {
         ])
       );
 
-    // minuteBucket = 0 -> triggers 3m fallback
+    // minuteBucket = 0 -> triggers 4m fallback
     const summary = await runScheduledTick(0, makeEnv(pem, kv), mockFetch);
     expect(summary.launched).toBe(true);
     expect(summary.launchStatus).toBe("EXISTS");
     expect(summary.targetShape).toBe("existing-1/2");
     expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(kv.put).toHaveBeenCalledTimes(1);
   });
 
   it("gates /status behind bearer token", async () => {

@@ -138,8 +138,52 @@ async function safeJson<T>(res: Response): Promise<T | null> {
   }
 }
 
-async function recordTelemetry(
-  kv: KVNamespace,
+export interface CombinedState {
+  launched: LaunchedState | null;
+  rateLimitUntil: number | null;
+  stats: SniperStats;
+  lastRun: RunSummary | null;
+  recentRuns: RunSummary[];
+}
+
+const STATE_KEY = "sniper_state";
+
+async function loadState(kv: KVNamespace, nowIso: string): Promise<CombinedState> {
+  const combined = await kv.get<CombinedState>(STATE_KEY, "json");
+  if (combined) {
+    return combined;
+  }
+
+  // One-time migration fallback from legacy multi-key layout
+  const [launched, lastRun, stats, recentRuns, rateLimitUntilRaw] = await Promise.all([
+    kv.get<LaunchedState>("launched", "json"),
+    kv.get<RunSummary>("last_run", "json"),
+    kv.get<SniperStats>("stats", "json"),
+    kv.get<RunSummary[]>("recent_runs", "json"),
+    kv.get("rate_limit_until"),
+  ]);
+
+  return {
+    launched: launched ?? null,
+    rateLimitUntil: rateLimitUntilRaw ? Number(rateLimitUntilRaw) : null,
+    stats: stats ?? {
+      startedAt: nowIso,
+      totalTicks: 0,
+      capacityChecks: 0,
+      launchAttempts: 0,
+      rateLimits: 0,
+      sensorHits: 0,
+      lastLaunchAttemptAt: null,
+      lastLaunchShape: null,
+      lastLaunchStatus: null,
+    },
+    lastRun: lastRun ?? null,
+    recentRuns: recentRuns ?? [],
+  };
+}
+
+function applyTelemetry(
+  state: CombinedState,
   summary: RunSummary,
   deltas: {
     capacityCheck?: boolean;
@@ -147,42 +191,23 @@ async function recordTelemetry(
     rateLimit?: boolean;
     sensorHit?: boolean;
   }
-): Promise<void> {
-  const [existingStats, existingRecent] = await Promise.all([
-    kv.get<SniperStats>("stats", "json"),
-    kv.get<RunSummary[]>("recent_runs", "json"),
-  ]);
-
-  const stats: SniperStats = existingStats ?? {
-    startedAt: summary.timestamp,
-    totalTicks: 0,
-    capacityChecks: 0,
-    launchAttempts: 0,
-    rateLimits: 0,
-    sensorHits: 0,
-    lastLaunchAttemptAt: null,
-    lastLaunchShape: null,
-    lastLaunchStatus: null,
-  };
-
-  stats.totalTicks += 1;
-  if (deltas.capacityCheck) stats.capacityChecks += 1;
+): void {
+  state.stats.totalTicks += 1;
+  if (deltas.capacityCheck) state.stats.capacityChecks += 1;
   if (deltas.launchAttempt) {
-    stats.launchAttempts += 1;
-    stats.lastLaunchAttemptAt = summary.timestamp;
-    stats.lastLaunchShape = summary.targetShape ?? null;
-    stats.lastLaunchStatus = summary.launchStatus ?? null;
+    state.stats.launchAttempts += 1;
+    state.stats.lastLaunchAttemptAt = summary.timestamp;
+    state.stats.lastLaunchShape = summary.targetShape ?? null;
+    state.stats.lastLaunchStatus = summary.launchStatus ?? null;
   }
-  if (deltas.rateLimit) stats.rateLimits += 1;
-  if (deltas.sensorHit) stats.sensorHits += 1;
+  if (deltas.rateLimit) state.stats.rateLimits += 1;
+  if (deltas.sensorHit) state.stats.sensorHits += 1;
+  state.lastRun = summary;
+  state.recentRuns = [summary, ...state.recentRuns].slice(0, 20);
+}
 
-  const recent = [summary, ...(existingRecent ?? [])].slice(0, 20);
-
-  await Promise.all([
-    kv.put("last_run", JSON.stringify(summary)),
-    kv.put("stats", JSON.stringify(stats)),
-    kv.put("recent_runs", JSON.stringify(recent)),
-  ]);
+async function saveState(kv: KVNamespace, state: CombinedState): Promise<void> {
+  await kv.put(STATE_KEY, JSON.stringify(state));
 }
 
 function isAuthorized(request: Request, url: URL, env: Env): boolean {
@@ -348,7 +373,7 @@ function renderDashboardHtml(payload: {
       </table>
     </div>
 
-    <p class="foot">Started: ${startedAt} • Last Check: ${lastCheck} • Auto-refreshes every 30s • Data &amp; OCIDs stay hidden</p>
+    <p class="foot">Started: ${startedAt} • Last Logged Probe: ${lastCheck} • 1-min sensor / 4-min fallback (~360 KV writes/day) • Auto-refreshes every 30s</p>
   </div>
 </body>
 </html>`;
@@ -360,32 +385,29 @@ export async function runScheduledTick(
   fetchFn: typeof fetch = fetch
 ): Promise<RunSummary> {
   const nowIso = new Date().toISOString();
+  const state = await loadState(env.SNIPER_STATE, nowIso);
 
   // 1. Short-circuit immediately if a VM was already launched
-  const launched = await env.SNIPER_STATE.get<LaunchedState>("launched", "json");
-  if (launched?.launched) {
+  if (state.launched?.launched) {
     const summary: RunSummary = {
       launched: true,
       skipped: true,
       reason: "already_launched",
-      targetShape: launched.shape,
+      targetShape: state.launched.shape,
       timestamp: nowIso,
     };
     console.log(JSON.stringify({ event: "tick", ...summary }));
     return summary;
   }
 
-  // 2. Respect rate-limit backoff window
-  const rateLimitUntilRaw = await env.SNIPER_STATE.get("rate_limit_until");
-  const rateLimitUntil = rateLimitUntilRaw ? Number(rateLimitUntilRaw) : 0;
-  if (Number.isFinite(rateLimitUntil) && rateLimitUntil > Date.now()) {
+  // 2. Respect rate-limit backoff window (do not burn a KV write while skipping)
+  if (state.rateLimitUntil && Number.isFinite(state.rateLimitUntil) && state.rateLimitUntil > Date.now()) {
     const summary: RunSummary = {
       skipped: true,
       reason: "rate_limit_backoff",
-      rateLimitUntil,
+      rateLimitUntil: state.rateLimitUntil,
       timestamp: nowIso,
     };
-    await recordTelemetry(env.SNIPER_STATE, summary, {});
     console.log(JSON.stringify({ event: "tick", ...summary }));
     return summary;
   }
@@ -416,14 +438,15 @@ export async function runScheduledTick(
     capHttpStatus = capRes.status;
     if (capRes.status === 429) {
       const until = Date.now() + 180_000;
-      await env.SNIPER_STATE.put("rate_limit_until", String(until), { expirationTtl: 600 });
+      state.rateLimitUntil = until;
       const summary: RunSummary = {
         sensorStatus: "RATE_LIMITED",
         httpStatus: 429,
         rateLimitUntil: until,
         timestamp: nowIso,
       };
-      await recordTelemetry(env.SNIPER_STATE, summary, { capacityCheck: true, rateLimit: true });
+      applyTelemetry(state, summary, { capacityCheck: true, rateLimit: true });
+      await saveState(env.SNIPER_STATE, state);
       console.log(JSON.stringify({ event: "tick", ...summary }));
       return summary;
     }
@@ -452,7 +475,8 @@ export async function runScheduledTick(
     sensorStatus = `ERROR_${err instanceof Error ? err.name : "UNKNOWN"}`;
   }
 
-  // 4. Decide whether to fire LaunchInstance (instant strike or every 3rd minute fallback)
+  // 4. Decide whether to fire LaunchInstance (instant strike or every 4th minute fallback)
+  // Using 4-min fallback keeps KV writes at ~360/day (36% of Cloudflare's 1,000/day free cap)
   let targetShape: string | null = null;
   let triggerReason: string | null = null;
   const minuteBucket = Math.floor(scheduledTimeMs / 60_000);
@@ -461,10 +485,10 @@ export async function runScheduledTick(
   if (sensorHit && availableShape) {
     targetShape = availableShape;
     triggerReason = "SENSOR-STRIKE";
-  } else if (minuteBucket % 3 === 0) {
-    const rotIdx = Math.floor(minuteBucket / 3) % FALLBACK_ROTATION.length;
+  } else if (minuteBucket % 4 === 0) {
+    const rotIdx = Math.floor(minuteBucket / 4) % FALLBACK_ROTATION.length;
     targetShape = FALLBACK_ROTATION[rotIdx];
-    triggerReason = "fallback-3m";
+    triggerReason = "fallback-4m";
   }
 
   if (!targetShape) {
@@ -476,7 +500,11 @@ export async function runScheduledTick(
       httpStatus: capHttpStatus || null,
       timestamp: nowIso,
     };
-    await recordTelemetry(env.SNIPER_STATE, summary, { capacityCheck: true, sensorHit });
+    // Skip KV write on quiet OUT_OF_CAPACITY ticks to stay well under the 1,000 writes/day free cap
+    if (sensorStatus !== "OUT_OF_CAPACITY") {
+      applyTelemetry(state, summary, { capacityCheck: true, sensorHit });
+      await saveState(env.SNIPER_STATE, state);
+    }
     console.log(JSON.stringify({ event: "tick", ...summary }));
     return summary;
   }
@@ -486,7 +514,7 @@ export async function runScheduledTick(
   const listRes = await ociRequest(auth, "GET", listUrl, undefined, fetchFn);
   if (listRes.status === 429) {
     const until = Date.now() + 180_000;
-    await env.SNIPER_STATE.put("rate_limit_until", String(until), { expirationTtl: 600 });
+    state.rateLimitUntil = until;
     const summary: RunSummary = {
       sensorStatus,
       targetShape,
@@ -496,7 +524,8 @@ export async function runScheduledTick(
       rateLimitUntil: until,
       timestamp: nowIso,
     };
-    await recordTelemetry(env.SNIPER_STATE, summary, { capacityCheck: true, rateLimit: true, sensorHit });
+    applyTelemetry(state, summary, { capacityCheck: true, rateLimit: true, sensorHit });
+    await saveState(env.SNIPER_STATE, state);
     console.log(JSON.stringify({ event: "tick", ...summary }));
     return summary;
   }
@@ -509,7 +538,8 @@ export async function runScheduledTick(
       httpStatus: listRes.status,
       timestamp: nowIso,
     };
-    await recordTelemetry(env.SNIPER_STATE, summary, { capacityCheck: true, sensorHit });
+    applyTelemetry(state, summary, { capacityCheck: true, sensorHit });
+    await saveState(env.SNIPER_STATE, state);
     console.log(JSON.stringify({ event: "tick", ...summary }));
     return summary;
   }
@@ -522,14 +552,14 @@ export async function runScheduledTick(
   if (active && active.id) {
     const sc = active.shapeConfig;
     const lbl = sc?.ocpus && sc?.memoryInGBs ? `existing-${Math.trunc(sc.ocpus)}/${Math.trunc(sc.memoryInGBs)}` : "existing";
-    const state: LaunchedState = {
+    state.launched = {
       launched: true,
       source: "existing",
       shape: lbl,
       instanceId: active.id,
       launchedAt: nowIso,
     };
-    await env.SNIPER_STATE.put("launched", JSON.stringify(state));
+    state.rateLimitUntil = null;
     const summary: RunSummary = {
       launched: true,
       sensorStatus,
@@ -539,7 +569,8 @@ export async function runScheduledTick(
       httpStatus: 200,
       timestamp: nowIso,
     };
-    await recordTelemetry(env.SNIPER_STATE, summary, { capacityCheck: true, sensorHit });
+    applyTelemetry(state, summary, { capacityCheck: true, sensorHit });
+    await saveState(env.SNIPER_STATE, state);
     console.log(JSON.stringify({ event: "launched", ...summary }));
     return summary;
   }
@@ -581,14 +612,14 @@ export async function runScheduledTick(
   const launchRes = await ociRequest(auth, "POST", `${baseUrl}/instances`, launchBody, fetchFn);
   if (launchRes.ok) {
     const inst = await safeJson<{ id?: string; lifecycleState?: string }>(launchRes);
-    const state: LaunchedState = {
+    state.launched = {
       launched: true,
       source: "launch",
       shape: targetShape,
       instanceId: inst?.id ?? "unknown",
       launchedAt: nowIso,
     };
-    await env.SNIPER_STATE.put("launched", JSON.stringify(state));
+    state.rateLimitUntil = null;
     const summary: RunSummary = {
       launched: true,
       sensorStatus,
@@ -598,7 +629,8 @@ export async function runScheduledTick(
       httpStatus: launchRes.status,
       timestamp: nowIso,
     };
-    await recordTelemetry(env.SNIPER_STATE, summary, { capacityCheck: true, launchAttempt: true, sensorHit });
+    applyTelemetry(state, summary, { capacityCheck: true, launchAttempt: true, sensorHit });
+    await saveState(env.SNIPER_STATE, state);
     console.log(JSON.stringify({ event: "launched", ...summary }));
     return summary;
   }
@@ -615,9 +647,13 @@ export async function runScheduledTick(
     launchStatus = "RATE_LIMITED";
     rateLimited = true;
     newRateLimitUntil = Date.now() + 180_000;
-    await env.SNIPER_STATE.put("rate_limit_until", String(newRateLimitUntil), { expirationTtl: 600 });
+    state.rateLimitUntil = newRateLimitUntil;
   } else if (errPayload?.code) {
     launchStatus = `${errPayload.code}:${launchRes.status}`;
+  }
+
+  if (!rateLimited) {
+    state.rateLimitUntil = null;
   }
 
   const summary: RunSummary = {
@@ -630,12 +666,13 @@ export async function runScheduledTick(
     rateLimitUntil: newRateLimitUntil,
     timestamp: nowIso,
   };
-  await recordTelemetry(env.SNIPER_STATE, summary, {
+  applyTelemetry(state, summary, {
     capacityCheck: true,
     launchAttempt: true,
     rateLimit: rateLimited,
     sensorHit,
   });
+  await saveState(env.SNIPER_STATE, state);
   console.log(JSON.stringify({ event: "tick", ...summary }));
   return summary;
 }
@@ -655,22 +692,14 @@ export default {
       return new Response("Not Found", { status: 404 });
     }
 
-    const [launched, lastRun, stats, recentRuns, rateLimitUntilRaw] = await Promise.all([
-      env.SNIPER_STATE.get<LaunchedState>("launched", "json"),
-      env.SNIPER_STATE.get<RunSummary>("last_run", "json"),
-      env.SNIPER_STATE.get<SniperStats>("stats", "json"),
-      env.SNIPER_STATE.get<RunSummary[]>("recent_runs", "json"),
-      env.SNIPER_STATE.get("rate_limit_until"),
-    ]);
-
-    const rateLimitUntil = rateLimitUntilRaw ? Number(rateLimitUntilRaw) : null;
+    const state = await loadState(env.SNIPER_STATE, new Date().toISOString());
 
     if (url.pathname === "/dashboard") {
       const html = renderDashboardHtml({
-        launched: launched ?? null,
-        stats: stats ?? null,
-        recentRuns: recentRuns ?? [],
-        rateLimitUntil,
+        launched: state.launched,
+        stats: state.stats,
+        recentRuns: state.recentRuns,
+        rateLimitUntil: state.rateLimitUntil,
       });
       return new Response(html, {
         status: 200,
@@ -683,14 +712,14 @@ export default {
 
     return Response.json(
       {
-        launched: Boolean(launched?.launched),
-        shape: launched?.shape ?? null,
-        source: launched?.source ?? null,
-        launchedAt: launched?.launchedAt ?? null,
-        rateLimitUntil,
-        stats: stats ?? null,
-        lastRun: lastRun ?? null,
-        recentRuns: recentRuns ?? [],
+        launched: Boolean(state.launched?.launched),
+        shape: state.launched?.shape ?? null,
+        source: state.launched?.source ?? null,
+        launchedAt: state.launched?.launchedAt ?? null,
+        rateLimitUntil: state.rateLimitUntil,
+        stats: state.stats,
+        lastRun: state.lastRun,
+        recentRuns: state.recentRuns,
       },
       { headers: { "cache-control": "no-store" } }
     );
